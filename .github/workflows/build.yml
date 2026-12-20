@@ -1,0 +1,96 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Проект лежит в game.zip (так проще загружать с телефона). Старые папки заменяются целиком.
+      - name: Unpack game.zip
+        run: |
+          if [ -f game.zip ]; then
+            rm -rf core android
+            unzip -o -q game.zip
+          fi
+          ls -la
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.8'
+
+      - name: Build debug APK
+        run: |
+          set +e
+          gradle --no-daemon --console=plain assembleDebug > build.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            {
+              echo '## Причина ошибки сборки'
+              echo '```'
+              grep -E '^e: |error:|What went wrong|Caused by|Could not|Execution failed|Unresolved|FAILURE' -A4 build.log | head -70
+              echo '```'
+              echo '## Конец лога'
+              echo '```'
+              tail -30 build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          tail -5 build.log
+          exit $code
+
+      # Подписанный release-APK собирается только если добавлены секреты ключа (см. KEYSTORE.md)
+      - name: Restore keystore
+        if: env.KEYSTORE_B64 != ''
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        if: env.KEYSTORE_B64 != ''
+        run: gradle --no-daemon --console=plain assembleRelease
+
+      - name: Collect APK files
+        run: |
+          mkdir -p out
+          cp android/build/outputs/apk/debug/*.apk out/2ostrova-debug.apk
+          if ls android/build/outputs/apk/release/*.apk 1> /dev/null 2>&1; then
+            cp android/build/outputs/apk/release/*.apk out/2ostrova-release.apk
+          fi
+          ls -la out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 2ostrova-apk-${{ github.run_number }}
+          path: out/*.apk
+
+      # Прямая ссылка для скачивания APK с телефона: вкладка Releases
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          prerelease: true
+          files: out/*.apk
